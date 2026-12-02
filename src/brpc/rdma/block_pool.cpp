@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/fast_rand.h"
@@ -41,6 +42,9 @@ DEFINE_int32(rdma_memory_pool_tls_cache_num, 128, "Number of cached block in tls
 DEFINE_bool(rdma_memory_pool_user_specified_memory, false,
             "If true, the user must call UserExtendBlockPool() to extend "
             "memory. bRPC will not handle memory extension.");
+DEFINE_bool(rdma_memory_pool_use_hugepage, false,
+            "Allocate RDMA memory pool using 2MB HugePages (MAP_HUGETLB|MAP_POPULATE), "
+            "falling back to 2MB-aligned MADV_HUGEPAGE + prefault on failure.");
 DEFINE_string(rdma_recv_block_type, "default", "Default size type for recv WR: "
               "default(8KB - 32B)/large(64KB - 32B)/huge(2MB - 32B)");
 
@@ -62,11 +66,12 @@ struct IdleNode {
 };
 
 struct Region {
-    Region() { start = 0; }
+    Region() { start = 0; is_mmap = false; }
     uintptr_t start;
     size_t size;
     uint32_t block_type;
     uint32_t id;  // lkey
+    bool is_mmap;
 };
 
 static const int32_t RDMA_MEMORY_POOL_MIN_REGIONS = 1;
@@ -132,9 +137,14 @@ uint32_t GetRegionId(const void* buf) {
     return r->id;
 }
 
-static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int block_type) {
-    auto region_base_guard = butil::MakeScopeGuard([region_base]() {
-        free(region_base);
+static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int block_type,
+                                 bool is_mmap = false) {
+    auto region_base_guard = butil::MakeScopeGuard([region_base, region_size, is_mmap]() {
+        if (is_mmap) {
+            munmap(region_base, region_size);
+        } else {
+            free(region_base);
+        }
     });
 
     if (g_region_num == FLAGS_rdma_memory_pool_max_regions) {
@@ -167,6 +177,7 @@ static void* ExtendBlockPoolImpl(void* region_base, size_t region_size, int bloc
     region->size = region_size;
     region->id = id;
     region->block_type = block_type;
+    region->is_mmap = is_mmap;
 
     for (size_t i = 0; i < g_buckets; ++i) {
         node[i]->start = (void*)(region->start + i * (region_size / g_buckets));
@@ -198,18 +209,59 @@ static void* ExtendBlockPool(size_t region_size, int block_type) {
     }
 
     // Regularize region size
-    region_size = region_size * BYTES_IN_MB / g_block_size[block_type] / g_buckets;
-    region_size *= g_block_size[block_type] * g_buckets;
+    const size_t align_unit = g_block_size[block_type] * g_buckets;
+    region_size = region_size * BYTES_IN_MB / align_unit * align_unit;
+    if (FLAGS_rdma_memory_pool_use_hugepage) {
+        const size_t hp_size = 2 * BYTES_IN_MB;
+        size_t lcm_unit = align_unit;
+        while (lcm_unit % hp_size != 0) {
+            lcm_unit += align_unit;
+        }
+        if (region_size >= lcm_unit) {
+            region_size = region_size / lcm_unit * lcm_unit;
+        }
+    }
 
     LOG(INFO) << "Start extend rdma memory " << region_size / BYTES_IN_MB << "MB";
 
     void* region_base = nullptr;
-    if (posix_memalign(&region_base, 4096, region_size) != 0) {
-        PLOG_EVERY_SECOND(ERROR) << "Memory not enough";
-        return nullptr;
+    bool is_mmap = false;
+    if (FLAGS_rdma_memory_pool_use_hugepage) {
+#ifdef MAP_HUGETLB
+        void* p = mmap(nullptr, region_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
+        if (p != MAP_FAILED) {
+            region_base = p;
+            is_mmap = true;
+            LOG(INFO) << "Allocated " << region_size / BYTES_IN_MB
+                      << "MB RDMA memory pool using 2MB HugePages (MAP_HUGETLB|MAP_POPULATE)";
+        } else {
+            PLOG(WARNING) << "MAP_HUGETLB allocation failed for "
+                          << region_size / BYTES_IN_MB
+                          << "MB RDMA pool, falling back to 2MB-aligned MADV_HUGEPAGE + prefault";
+        }
+#endif
+        if (region_base == nullptr) {
+            if (posix_memalign(&region_base, 2 * BYTES_IN_MB, region_size) != 0) {
+                PLOG_EVERY_SECOND(ERROR) << "Memory not enough";
+                return nullptr;
+            }
+#ifdef MADV_HUGEPAGE
+            madvise(region_base, region_size, MADV_HUGEPAGE);
+#endif
+            volatile char* bytes = static_cast<volatile char*>(region_base);
+            for (size_t off = 0; off < region_size; off += 4096) {
+                bytes[off] = 0;
+            }
+        }
+    } else {
+        if (posix_memalign(&region_base, 4096, region_size) != 0) {
+            PLOG_EVERY_SECOND(ERROR) << "Memory not enough";
+            return nullptr;
+        }
     }
 
-    return ExtendBlockPoolImpl(region_base, region_size, block_type);
+    return ExtendBlockPoolImpl(region_base, region_size, block_type, is_mmap);
 }
 
 void* ExtendBlockPoolByUser(void* region_base, size_t region_size, int block_type) {
@@ -624,8 +676,13 @@ void DestroyBlockPool() {
         if (g_regions[i].start == 0) {
             break;
         }
-        free((void*)g_regions[i].start);
+        if (g_regions[i].is_mmap) {
+            munmap((void*)g_regions[i].start, g_regions[i].size);
+        } else {
+            free((void*)g_regions[i].start);
+        }
         g_regions[i].start = 0;
+        g_regions[i].is_mmap = false;
     }
     g_region_num = 0;
     g_cb = nullptr;
