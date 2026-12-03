@@ -107,7 +107,11 @@ struct ButexPthreadWaiter : public ButexWaiter {
 
 typedef butil::LinkedList<ButexWaiter> ButexWaiterList;
 
-enum ButexPthreadSignal { PTHREAD_NOT_SIGNALLED, PTHREAD_SIGNALLED };
+enum ButexPthreadSignal {
+    PTHREAD_NOT_SIGNALLED = 0,
+    PTHREAD_SLEEPING = 1,
+    PTHREAD_SIGNALLED = 2,
+};
 
 struct BAIDU_CACHELINE_ALIGNMENT Butex {
     Butex() {}
@@ -132,14 +136,24 @@ struct ObjectPoolWithASanPoison<bthread::Butex> : false_type {};
 
 namespace bthread {
 
+inline void butex_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
 static void wakeup_pthread(ButexPthreadWaiter* pw) {
-    // release fence makes wait_pthread see changes before wakeup.
-    pw->sig.store(PTHREAD_SIGNALLED, butil::memory_order_release);
-    // At this point, wait_pthread() possibly has woken up and destroyed `pw'.
-    // In which case, futex_wake_private() should return EFAULT.
-    // If crash happens in future, `pw' can be made TLS and never destroyed
-    // to solve the issue.
-    futex_wake_private(&pw->sig, 1);
+    // Doorbell handshake: atomically mark PTHREAD_SIGNALLED and read previous
+    // state while `pw` is still owned by wait_pthread(). Only invoke futex_wake
+    // when wait_pthread() actually armed PTHREAD_SLEEPING.
+    const int prev = pw->sig.exchange(PTHREAD_SIGNALLED, butil::memory_order_acq_rel);
+    if (prev == PTHREAD_SLEEPING) {
+        futex_wake_private(&pw->sig, 1);
+    }
 }
 
 bool erase_from_butex(ButexWaiter*, bool, WaiterState);
@@ -150,6 +164,44 @@ int wait_pthread(ButexPthreadWaiter& pw, const timespec* abstime) {
     int64_t timeout_us = 0;
     int rc;
 
+    const uint32_t cfg_spin_us = FLAGS_bthread_pthread_wait_spin_us != 0
+                                     ? FLAGS_bthread_pthread_wait_spin_us
+                                     : (FLAGS_bthread_worker_poll_mode ? 500u : 0u);
+    if (cfg_spin_us > 0) {
+        int64_t spin_ns = static_cast<int64_t>(cfg_spin_us) * 1000L;
+        if (abstime != nullptr) {
+            const int64_t rem_us =
+                butil::timespec_to_microseconds(*abstime) - butil::gettimeofday_us();
+            if (rem_us <= 0) {
+                spin_ns = 0;
+            } else if (rem_us * 1000L < spin_ns) {
+                spin_ns = rem_us * 1000L;
+            }
+        }
+        if (spin_ns > 0) {
+            const int64_t start_ns = butil::cpuwide_time_ns();
+            uint64_t spins = 0;
+            while (true) {
+                if (pw.sig.load(butil::memory_order_acquire) == PTHREAD_SIGNALLED) {
+                    return 0;
+                }
+                butex_cpu_relax();
+                if ((++spins & 63) == 0 &&
+                    butil::cpuwide_time_ns() - start_ns >= spin_ns) {
+                    break;
+                }
+            }
+        }
+    }
+
+    int expected = PTHREAD_NOT_SIGNALLED;
+    if (!pw.sig.compare_exchange_strong(expected, PTHREAD_SLEEPING,
+                                        butil::memory_order_acq_rel,
+                                        butil::memory_order_acquire)) {
+        // wakeup_pthread() already stored PTHREAD_SIGNALLED.
+        return 0;
+    }
+
     while (true) {
         if (abstime != nullptr) {
             timeout_us = butil::timespec_to_microseconds(*abstime) - butil::gettimeofday_us();
@@ -157,12 +209,11 @@ int wait_pthread(ButexPthreadWaiter& pw, const timespec* abstime) {
             ptimeout = &timeout;
         }
         if (timeout_us > MIN_SLEEP_US || abstime == nullptr) {
-            rc = futex_wait_private(&pw.sig, PTHREAD_NOT_SIGNALLED, ptimeout);
-            if (PTHREAD_NOT_SIGNALLED != pw.sig.load(butil::memory_order_acquire)) {
-                // If `sig' is changed, wakeup_pthread() must be called and `pw'
-                // is already removed from the butex.
-                // Acquire fence makes this thread sees changes before wakeup.
-                return rc;
+            rc = futex_wait_private(&pw.sig, PTHREAD_SLEEPING, ptimeout);
+            if (PTHREAD_SIGNALLED == pw.sig.load(butil::memory_order_acquire)) {
+                // If `sig' is PTHREAD_SIGNALLED, wakeup_pthread() was called
+                // and `pw' is already removed from the butex.
+                return 0;
             }
         } else {
             errno = ETIMEDOUT;
@@ -175,7 +226,7 @@ int wait_pthread(ButexPthreadWaiter& pw, const timespec* abstime) {
             if (!erase_from_butex(&pw, false, WAITER_STATE_TIMEDOUT)) {
                 // Another thread is erasing `pw' as well, wait for the signal.
                 // Acquire fence makes this thread sees changes before wakeup.
-                if (pw.sig.load(butil::memory_order_acquire) == PTHREAD_NOT_SIGNALLED) {
+                if (pw.sig.load(butil::memory_order_acquire) != PTHREAD_SIGNALLED) {
                     // already timedout, abstime and ptimeout are expired.
                     abstime = nullptr;
                     ptimeout = nullptr;

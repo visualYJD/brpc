@@ -220,11 +220,105 @@ bool TaskGroup::is_stopped(bthread_t tid) {
     return true;
 }
 
+extern BAIDU_CACHELINE_ALIGNMENT butil::atomic<int> g_active_spinners;
+
+inline void bthread_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
+static inline bool try_acquire_worker_spinner(int max_spinners, bool* counted) {
+    if (max_spinners <= 0) {
+        *counted = false;
+        return true;
+    }
+    int cur = g_active_spinners.load(butil::memory_order_relaxed);
+    while (true) {
+        if (cur >= max_spinners) {
+            *counted = false;
+            return false;
+        }
+        if (g_active_spinners.compare_exchange_weak(
+                cur, cur + 1,
+                butil::memory_order_acq_rel,
+                butil::memory_order_relaxed)) {
+            *counted = true;
+            return true;
+        }
+    }
+}
+
+static inline void release_worker_spinner(bool counted) {
+    if (counted) {
+        g_active_spinners.fetch_sub(1, butil::memory_order_release);
+    }
+}
+
 bool TaskGroup::wait_task(bthread_t* tid) {
     do {
 #ifndef BTHREAD_DONT_SAVE_PARKING_STATE
         if (_last_pl_state.stopped()) {
             return false;
+        }
+        const bool poll_mode = FLAGS_bthread_worker_poll_mode;
+        const uint32_t spin_us = FLAGS_bthread_worker_idle_spin_us;
+        bool counted_spinner = false;
+        if ((poll_mode || spin_us > 0) &&
+            try_acquire_worker_spinner(FLAGS_bthread_worker_max_spinners, &counted_spinner)) {
+            _is_spinning.store(true, butil::memory_order_release);
+            _pl->begin_spin();
+            if (steal_task(tid)) {
+                _pl->end_spin();
+                _is_spinning.store(false, butil::memory_order_relaxed);
+                release_worker_spinner(counted_spinner);
+                return true;
+            }
+            const int64_t spin_ns = static_cast<int64_t>(spin_us) * 1000L;
+            const int64_t since_ns = poll_mode ? 0 : butil::cpuwide_time_ns();
+            uint64_t spins = 0;
+            while (true) {
+                if (_last_pl_state.stopped()) {
+                    _pl->end_spin();
+                    _is_spinning.store(false, butil::memory_order_relaxed);
+                    release_worker_spinner(counted_spinner);
+                    return false;
+                }
+                bthread_cpu_relax();
+                // Read-only S-state cache checks (zero bus traffic while idle):
+                if (_pl->get_state() != _last_pl_state ||
+                    _rq.volatile_size() != 0 ||
+                    !_remote_rq._tasks.empty()) {
+                    if (steal_task(tid)) {
+                        _pl->end_spin();
+                        _is_spinning.store(false, butil::memory_order_relaxed);
+                        release_worker_spinner(counted_spinner);
+                        return true;
+                    }
+                }
+                if ((++spins & 63) == 0) {
+                    if ((spins & 127) == 0 && steal_task(tid)) {
+                        _pl->end_spin();
+                        _is_spinning.store(false, butil::memory_order_relaxed);
+                        release_worker_spinner(counted_spinner);
+                        return true;
+                    }
+                    if (!poll_mode && butil::cpuwide_time_ns() - since_ns > spin_ns) {
+                        break;
+                    }
+                }
+            }
+            _is_spinning.store(false, butil::memory_order_release);
+            release_worker_spinner(counted_spinner);
+            _pl->end_spin_and_wait(_last_pl_state);
+            if (steal_task(tid)) {
+                return true;
+            }
+            continue;
         }
         _pl->wait(_last_pl_state);
         if (steal_task(tid)) {
@@ -963,7 +1057,7 @@ void TaskGroup::ready_to_run_remote(TaskMeta* meta, bool nosignal) {
         _remote_num_nosignal = 0;
         _remote_nsignaled += 1 + additional_signal;
         _remote_rq._mutex.unlock();
-        _control->signal_task(1 + additional_signal, _tag);
+        _control->signal_task(1 + additional_signal, _tag, _pl);
     }
 }
 
@@ -976,7 +1070,7 @@ void TaskGroup::flush_nosignal_tasks_remote_locked(butil::Mutex& locked_mutex) {
     _remote_num_nosignal = 0;
     _remote_nsignaled += val;
     locked_mutex.unlock();
-    _control->signal_task(val, _tag);
+    _control->signal_task(val, _tag, _pl);
 }
 
 void TaskGroup::ready_to_run_general(TaskMeta* meta, bool nosignal) {

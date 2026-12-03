@@ -63,6 +63,20 @@ namespace bthread {
 DEFINE_bool(parking_lot_no_signal_when_no_waiter, false,
             "ParkingLot doesn't signal when there is no waiter. "
             "In busy worker scenarios, signal overhead can be reduced.");
+DEFINE_bool(bthread_worker_poll_mode, false,
+            "When true, bthread workers poll continuously for ready bthreads "
+            "without sleeping in futex (modeled after blockcache --poll_mode).");
+DEFINE_uint32(bthread_worker_idle_spin_us, 0,
+              "Microseconds an idle bthread worker spins polling for work before "
+              "parking in futex; ignored when bthread_worker_poll_mode=true "
+              "(modeled after blockcache --idle_poll_us).");
+DEFINE_int32(bthread_worker_max_spinners, 0,
+             "Max concurrent idle-spinning bthread workers (0 = unlimited). "
+             "Caps spin CPU usage and preserves turbo frequency under mixed load.");
+DEFINE_uint32(bthread_pthread_wait_spin_us, 0,
+              "Microseconds a non-bthread pthread spins in butex_wait before "
+              "sleeping in futex (when 0 and bthread_worker_poll_mode=true, "
+              "defaults to 500us).");
 DEFINE_bool(enable_bthread_priority_queue, false, "Whether to enable priority queue");
 
 DECLARE_int32(bthread_concurrency);
@@ -71,6 +85,7 @@ DECLARE_int32(bthread_parking_lot_of_each_tag);
 
 extern pthread_mutex_t g_task_control_mutex;
 EXTERN_BAIDU_VOLATILE_THREAD_LOCAL(TaskGroup*, tls_task_group);
+BAIDU_CACHELINE_ALIGNMENT butil::atomic<int> g_active_spinners(0);
 void (*g_worker_startfn)() = nullptr;
 void (*g_tagged_worker_startfn)(bthread_tag_t) = nullptr;
 
@@ -356,7 +371,18 @@ TaskGroup* TaskControl::choose_one_group(bthread_tag_t tag) {
     auto& groups = tag_group(tag);
     const auto ngroup = tag_ngroup(tag).load(butil::memory_order_acquire);
     if (ngroup != 0) {
-        return groups[butil::fast_rand_less_than(ngroup)];
+        const size_t start = butil::fast_rand_less_than(ngroup);
+        if ((FLAGS_bthread_worker_poll_mode || FLAGS_bthread_worker_idle_spin_us > 0) &&
+            (FLAGS_bthread_worker_max_spinners <= 0 ||
+             g_active_spinners.load(butil::memory_order_relaxed) > 0)) {
+            for (size_t i = 0; i < ngroup; ++i) {
+                TaskGroup* g = groups[(start + i) % ngroup];
+                if (g != nullptr && g->is_spinning()) {
+                    return g;
+                }
+            }
+        }
+        return groups[start];
     }
     CHECK(false) << "Impossible: ngroup is 0";
     return nullptr;
@@ -664,6 +690,10 @@ bool TaskControl::steal_task(bthread_t* tid, size_t* seed, size_t offset) {
 }
 
 void TaskControl::signal_task(int num_task, bthread_tag_t tag) {
+    signal_task(num_task, tag, nullptr);
+}
+
+void TaskControl::signal_task(int num_task, bthread_tag_t tag, ParkingLot* preferred_pl) {
     if (num_task <= 0) {
         return;
     }
@@ -675,9 +705,36 @@ void TaskControl::signal_task(int num_task, bthread_tag_t tag) {
         num_task = 2;
     }
     auto& pl = tag_pl(tag);
-    size_t start_index = butil::fmix64(pthread_numeric_id()) % _pl_num_of_each_tag;
+    const size_t base_index = butil::fmix64(pthread_numeric_id()) % _pl_num_of_each_tag;
+    if (FLAGS_bthread_worker_poll_mode || FLAGS_bthread_worker_idle_spin_us > 0) {
+        if (preferred_pl != nullptr) {
+            num_task -= preferred_pl->try_signal_spinner(num_task);
+            if (num_task <= 0) {
+                return;
+            }
+        }
+        if (FLAGS_bthread_worker_max_spinners <= 0 ||
+            g_active_spinners.load(butil::memory_order_relaxed) > 0) {
+            size_t spin_idx = base_index;
+            for (size_t i = 0; i < _pl_num_of_each_tag && num_task > 0; ++i) {
+                num_task -= pl[spin_idx].try_signal_spinner(1);
+                if (++spin_idx >= _pl_num_of_each_tag) {
+                    spin_idx = 0;
+                }
+            }
+            if (num_task <= 0) {
+                return;
+            }
+        }
+    }
+    if (preferred_pl != nullptr) {
+        num_task -= preferred_pl->signal(1);
+    }
+    size_t start_index = base_index;
     for (size_t i = 0; i < _pl_num_of_each_tag && num_task > 0; ++i) {
-        num_task -= pl[start_index].signal(1);
+        if (&pl[start_index] != preferred_pl) {
+            num_task -= pl[start_index].signal(1);
+        }
         if (++start_index >= _pl_num_of_each_tag) {
             start_index = 0;
         }

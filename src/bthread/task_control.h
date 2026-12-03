@@ -66,6 +66,7 @@ public:
 
     // Tell other groups that `n' tasks was just added to caller's runqueue
     void signal_task(int num_task, bthread_tag_t tag);
+    void signal_task(int num_task, bthread_tag_t tag, ParkingLot* preferred_pl);
 
     // Stop and join worker threads in TaskControl.
     void stop_and_join();

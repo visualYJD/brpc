@@ -344,6 +344,10 @@ friend class TaskControl;
 
     void set_pl(ParkingLot* pl) { _pl = pl; }
 
+    bool is_spinning() const {
+        return _is_spinning.load(butil::memory_order_relaxed);
+    }
+
     static bool is_main_task(TaskGroup* g, bthread_t tid) {
         return g->_main_tid == tid;
     }
@@ -381,6 +385,7 @@ friend class TaskControl;
 
     // Worker thread id.
     pthread_t _tid{};
+    butil::atomic<bool> _is_spinning{false};
 };
 
 }  // namespace bthread
